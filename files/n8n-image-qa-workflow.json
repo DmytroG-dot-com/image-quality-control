@@ -1,0 +1,141 @@
+{
+  "name": "Image QA Workflow",
+  "nodes": [
+    {
+      "parameters": {
+        "path": "image-qa",
+        "httpMethod": "POST",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "1",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "webhookId": "a9f6f2e0-3f21-4d45-9b17-8c7ec0d4b2b0"
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first();\nconst binary = input.binary ?? {};\nconst entries = Object.entries(binary);\n\nif (!entries.length) {\n  throw new Error('No image files were received by the webhook.');\n}\n\nconst files = entries.map(([key, value], index) => {\n  const fileName = String(value.fileName ?? key ?? `image-${index + 1}`);\n  const mimeType = String(value.mimeType ?? 'application/octet-stream');\n  return {\n    filename: fileName,\n    mimeType,\n    dataUrl: `data:${mimeType};base64,${value.data}`\n  };\n});\n\nreturn [\n  {\n    json: {\n      files,\n      fileNames: files.map((file) => file.filename)\n    }\n  }\n];"
+      },
+      "id": "2",
+      "name": "Normalize Uploads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const files = $json.files ?? [];\nconst fileList = files\n  .map((file, index) => `${index + 1}. ${file.filename}`)\n  .join('\\n');\n\nconst prompt = [\n  'You are an image QA reviewer.',\n  'Review the uploaded images in order and return ONLY valid JSON.',\n  'Use this exact shape:',\n  '{',\n  '  \"batch\": {',\n  '    \"batchEmoji\": \"✅\",',\n  '    \"batchScore\": 8,',\n  '    \"decision\": \"Pass\"',\n  '  },',\n  '  \"files\": [',\n  '    {',\n  '      \"filename\": \"same filename as provided\",',\n  '      \"rating\": { \"emoji\": \"🟢\", \"score\": 8 },',\n  '      \"status\": \"Pass\",',\n  '      \"problems\": []',\n  '    }',\n  '  ],',\n  '  \"finalMessage\": \"one short summary sentence\"',\n  '}',\n  'Rules:',\n  '- Use one entry per uploaded image.',\n  '- Keep problems empty when there are none.',\n  '- Batch score should reflect the worst image and overall consistency.',\n  '- If there are no visible problems, use Pass.',\n  'Files in order:',\n  fileList\n].join('\\n');\n\nreturn [\n  {\n    json: {\n      requestBody: {\n        model: 'gpt-4o-mini',\n        temperature: 0.2,\n        response_format: {\n          type: 'json_object'\n        },\n        messages: [\n          {\n            role: 'user',\n            content: [\n              {\n                type: 'text',\n                text: prompt\n              },\n              ...files.map((file) => ({\n                type: 'image_url',\n                image_url: {\n                  url: file.dataUrl\n                }\n              }))\n            ]\n          }\n        ]\n      }\n    }\n  }\n];"
+      },
+      "id": "3",
+      "name": "Build Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParametersUi": {
+          "parameter": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $env.OPENAI_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "jsonBody": "={{ JSON.stringify($json.requestBody) }}",
+        "options": {}
+      },
+      "id": "4",
+      "name": "Analyze With OpenAI",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        1020,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const content = $json.choices?.[0]?.message?.content ?? '';\nlet parsed;\n\ntry {\n  parsed = typeof content === 'string' ? JSON.parse(content) : content;\n} catch (error) {\n  parsed = null;\n}\n\nif (!parsed || typeof parsed !== 'object') {\n  return [\n    {\n      json: {\n        batch: {\n          batchEmoji: '⚠️',\n          batchScore: 0,\n          decision: 'Could not parse model output'\n        },\n        files: [],\n        finalMessage: typeof content === 'string' && content ? content : 'The model response could not be parsed as JSON.'\n      }\n    }\n  ];\n}\n\nconst batch = parsed.batch && typeof parsed.batch === 'object' ? parsed.batch : {};\nconst files = Array.isArray(parsed.files)\n  ? parsed.files.map((file, index) => ({\n      filename: String(file?.filename ?? `image-${index + 1}`),\n      emoji: typeof file?.rating?.emoji === 'string' ? file.rating.emoji : undefined,\n      score: typeof file?.rating?.score === 'number' ? file.rating.score : undefined,\n      status: typeof file?.status === 'string' ? file.status : undefined,\n      problems: Array.isArray(file?.problems)\n        ? file.problems.map((problem) => String(problem))\n        : undefined\n    }))\n  : [];\n\nreturn [\n  {\n    json: {\n      batch: {\n        batchEmoji: typeof batch.batchEmoji === 'string' ? batch.batchEmoji : undefined,\n        batchScore: typeof batch.batchScore === 'number' ? batch.batchScore : undefined,\n        decision: typeof batch.decision === 'string' ? batch.decision : undefined\n      },\n      files,\n      finalMessage: typeof parsed.finalMessage === 'string' ? parsed.finalMessage : undefined\n    }\n  }\n];"
+      },
+      "id": "5",
+      "name": "Format Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Uploads",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Uploads": {
+      "main": [
+        [
+          {
+            "node": "Build Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Request": {
+      "main": [
+        [
+          {
+            "node": "Analyze With OpenAI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze With OpenAI": {
+      "main": [
+        [
+          {
+            "node": "Format Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {},
+  "versionId": "1"
+}
